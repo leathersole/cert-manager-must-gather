@@ -1,5 +1,7 @@
 FROM quay.io/openshift/origin-must-gather:4.16
 
+ENV CERT_MANAGER_MUST_GATHER_VERSION=0.0.2
+
 # Save original gather script
 RUN mv /usr/bin/gather /usr/bin/gather_original
 
