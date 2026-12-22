@@ -35,7 +35,16 @@ oc adm must-gather \
   --image=quay.io/leathersole/gateway-api-must-gather:0.0.2
 ```
 
-- The istio image version must match the Service Mesh operator version (see Red Hat Solution 3131146).
+- The istio image version must match the installed Service Mesh operator version — the operator CSV's major.minor, e.g. operator `3.1.13` → `:3.1`. Look it up with:
+
+  ```sh
+  oc get csv -A | grep -m1 servicemeshoperator
+  # or, printing just the image tag:
+  oc get csv -A -o custom-columns='N:.metadata.name,V:.spec.version' --no-headers \
+    | awk '$1 ~ /^servicemeshoperator/ {split($2,v,"."); print v[1]"."v[2]; exit}'
+  ```
+
+  (`-A` finds the operator regardless of install namespace, e.g. `openshift-operators` as well as `istio-system`. If more than one Service Mesh operator is installed, match the one managing the mesh under investigation.)
 - When any `--image` is passed, the default must-gather image is NOT executed. For platform-level diagnostics (CVO, ClusterOperators, audit logs, ...) run a plain `oc adm must-gather` separately.
 
 ### Security note
