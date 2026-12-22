@@ -40,6 +40,8 @@ oc adm must-gather \
 
 ### Security note
 
-Like the default must-gather, the collected namespace dumps contain Secrets (including TLS private keys) in plain text. Treat the output directory as confidential.
+Secrets are gathered via `oc adm inspect`, which elides secret data: every data key except the public certificate keys (`tls.crt`, `ca.crt`, `service-ca.crt`) is replaced with a byte-count placeholder such as `1704 bytes long` (`elideSecret` in openshift/oc), and the `openshift.io/token-secret.value` annotation is cleared. Private keys and tokens therefore never appear in the dump.
+
+The output still contains confidential material, though: pod logs (current and previous), ConfigMaps and cert-manager custom resources are written as-is, and public certificate chains are kept in full on purpose. Treat the output directory as confidential.
 
 In order to get data about other parts of the cluster you should run just `oc adm must-gather` (without passing a custom image). Run `oc adm must-gather -h` to see more options.
