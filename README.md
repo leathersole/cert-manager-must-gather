@@ -1,21 +1,45 @@
 # cert-manager-must-gather
-A client tool for gathering cert-manager information in a OpenShift cluster 
+A client tool for gathering cert-manager information in an OpenShift cluster
 
 cert-manager must-gather
-=================
+========================
 
 `cert-manager must-gather` is a tool built on top of [OpenShift must-gather](https://github.com/openshift/must-gather) that expands its capabilities to gather cert-manager information.
 
 ### Usage
 ```sh
-oc adm must-gather --image=quay.io/leathersole/cert-manager-must-gather:0.0.2
+oc adm must-gather --image=quay.io/leathersole/cert-manager-must-gather:0.0.3
 ```
 
 The command above will create a local directory with a dump of the cert-manager state. Note that this command will only get data related to the cert-manager part of the OpenShift cluster.
 
 You will get a dump of:
-- The cert-manager Operator namespace (and its children objects)
-- All cert-manager CRD's definitions
-- All cert-manager CRD's objects (Certificate in a given namespace, etc)
+- The cert-manager operator namespace(s) (and their children objects, including pod logs)
+- OLM resources for the operator namespace(s) (Subscription, InstallPlan, ClusterServiceVersion, OperatorGroup, OperatorCondition, CatalogSource, Operator, OLMConfig) — `oc adm inspect ns/<ns>` does not collect these
+- All cert-manager CRD definitions (any `*.cert-manager.io` CRD, discovered dynamically, including `trust.cert-manager.io` and `policy.cert-manager.io`)
+- All cert-manager CRs in every namespace that holds them, plus cluster-scoped CRs (`ClusterIssuer`, `Bundle`, `CertificateRequestPolicy`) even when no namespaced CR exists
+- cert-manager-related ClusterRoles and ClusterRoleBindings (selectors cover the Red Hat cert-manager-operator, the upstream jetstack OLM operator and Helm installs)
+- Nodes and the `openshift-cluster-version` namespace (so the OpenShift version is known from this dump alone)
 
-In order to get data about other parts of the cluster (not specific to cert-manager) you should run just `oc adm must-gather` (without passing a custom image). Run `oc adm must-gather -h` to see more options.
+The operator namespace is detected both via the cert-manager pods (`app=cert-manager`) and via the ClusterServiceVersion that is actually installed (status `InstallSucceeded` etc., not `Copied`), so AllNamespaces installs into e.g. `openshift-operators` are covered too.
+
+### Recommended combined usage
+
+For Kuadrant / RHCL investigations run this image together with the Kuadrant, istio and Gateway API images:
+
+```sh
+oc adm must-gather \
+  --image=registry.redhat.io/openshift-service-mesh/istio-must-gather-rhel9:<OSSM operator version> \
+  --image=quay.io/leathersole/kuadrant-must-gather:0.0.3 \
+  --image=quay.io/leathersole/cert-manager-must-gather:0.0.3 \
+  --image=quay.io/leathersole/gateway-api-must-gather:0.0.2
+```
+
+- The istio image version must match the Service Mesh operator version (see Red Hat Solution 3131146).
+- When any `--image` is passed, the default must-gather image is NOT executed. For platform-level diagnostics (CVO, ClusterOperators, audit logs, ...) run a plain `oc adm must-gather` separately.
+
+### Security note
+
+Like the default must-gather, the collected namespace dumps contain Secrets (including TLS private keys) in plain text. Treat the output directory as confidential.
+
+In order to get data about other parts of the cluster you should run just `oc adm must-gather` (without passing a custom image). Run `oc adm must-gather -h` to see more options.

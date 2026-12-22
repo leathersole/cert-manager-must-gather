@@ -13,6 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# shellcheck disable=SC2086
+# Word splitting of the resource/namespace list variables is intentional
+# throughout this script: each loop iterates over the whitespace-separated
+# items produced by the oc commands below.
+
 BASE_COLLECTION_PATH="/must-gather"
 
 # make sure we honor --since and --since-time args passed to oc must-gather
@@ -30,11 +35,14 @@ get_log_collection_args() {
   fi
 }
 
-# Get the CRDs that belong to cert-manager
+# Get the CRDs that belong to cert-manager (any *.cert-manager.io CRD,
+# including trust.cert-manager.io and policy.cert-manager.io).
+# Discovery is dynamic, so CRDs added after this script was written
+# (Bundles, CertificateRequestPolicies, ...) are picked up automatically.
 function getCRDs() {
   local result=()
   local output
-  output=$(oc get crds -o custom-columns=NAME:metadata.name --no-headers | grep 'cert-manager\.io')
+  output=$(oc get crds -o custom-columns=NAME:metadata.name --no-headers 2>/dev/null | grep 'cert-manager\.io')
   for crd in ${output}; do
     result+=("${crd}")
   done
@@ -42,17 +50,69 @@ function getCRDs() {
   echo "${result[@]}"
 }
 
+# Get the namespace that runs the cert-manager pods (any pod labelled
+# app=cert-manager). Works for the Red Hat cert-manager-operator, the
+# upstream jetstack OLM operator and Helm installs. Empty when no such pod
+# exists.
+function getCertManagerPodNamespace() {
+  oc get pods --all-namespaces -l app=cert-manager -o jsonpath="{.items[0].metadata.namespace}" 2>/dev/null
+}
+
+# Gets the namespace(s) where a cert-manager ClusterServiceVersion is actually
+# installed, as opposed to a namespace where OLM merely "Copied" the CSV for
+# visibility (which happens in every namespace when the operator is installed
+# cluster-scoped, e.g. via an AllNamespaces OperatorGroup). Covers both the
+# Red Hat cert-manager-operator CSV and the upstream jetstack cert-manager CSV.
+function getCertManagerOperatorNamespaces() {
+  local result=()
+  local entries
+
+  entries=$(oc get csv --all-namespaces -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,REASON:.status.reason --no-headers 2>/dev/null | grep -E "^\S+[[:space:]]+cert-manager(-operator)?\.")
+  while read -r namespace name reason; do
+    if [ -n "${namespace}" ] && [ "${reason}" != "Copied" ]; then
+      result+=" ${namespace} "
+    fi
+  done <<< "${entries}"
+
+  echo "$(unique ${result[@]})"
+}
+
+# Get the namespaces that hold cert-manager custom resources.
+# $1: whitespace-separated list of cert-manager CRD names
 function getCertManagerNamespaces() {
+  local crds="${1}"
   local result=()
 
   for crd in ${crds}; do
-    local namespaces=$(oc get ${crd} --all-namespaces -o jsonpath='{.items[*].metadata.namespace}')
+    local namespaces
+    namespaces=$(oc get ${crd} --all-namespaces -o jsonpath='{.items[*].metadata.namespace}' 2>/dev/null)
     for namespace in ${namespaces}; do
       result+=" ${namespace} "
     done
   done
 
-  echo "$(unique ${result})"
+  echo "$(unique ${result[@]})"
+}
+
+# Get the cluster-scoped cert-manager CRDs (e.g. clusterissuers, bundles,
+# certificaterequestpolicies) among the given CRDs, so their custom resources
+# can be inspected explicitly instead of relying on the
+# "<cluster-scoped CRD> -n <ns>" side effect of oc adm inspect (which needs
+# some namespaced cert-manager CR to exist first).
+# $1: whitespace-separated list of cert-manager CRD names
+function getClusterScopedCRDs() {
+  local crds="${1}"
+  local result=""
+  local scope
+
+  for crd in ${crds}; do
+    scope=$(oc get crd "${crd}" -o jsonpath='{.spec.scope}' 2>/dev/null)
+    if [ "${scope}" = "Cluster" ]; then
+      result+="${crd} "
+    fi
+  done
+
+  echo "${result}"
 }
 
 function version() {
@@ -94,20 +154,25 @@ function inspect() {
   fi
 }
 
+# Inspect a namespace (standard resources with pod logs), every cert-manager
+# CRD in it, and the roles/rolebindings/network attachment definitions.
+# $1: namespace
+# $2: whitespace-separated list of cert-manager CRD names
 function inspectNamespace() {
-  local ns
-  ns=$1
+  local ns="${1}"
+  local crds="${2}"
 
   inspect "ns/$ns"
-  for crd in $crds; do
+  for crd in ${crds}; do
     inspect "$crd" "$ns"
   done
   inspect net-attach-def,roles,rolebindings "$ns"
 }
 
+# Function that sorts and reduces a list to unique values
 function unique() {
-  local list="${@}"
-  echo "${list[@]}" | tr ' ' '\n' | sort -u | tr '\n' ' '
+  local list="${*}"
+  echo "${list}" | tr ' ' '\n' | sort -u | tr '\n' ' '
 }
 
 function main() {
@@ -117,38 +182,78 @@ function main() {
   echo
 
   versionFile="${BASE_COLLECTION_PATH}/version"
-  echo "cert-manager/must-gather"> "$versionFile"
+  echo "cert-manager/must-gather" > "$versionFile"
   version >> "$versionFile"
 
   # set global variable which is used when calling 'oc adm inspect'
   get_log_collection_args
 
-  operatorNamespace=$(oc get pods --all-namespaces -l app=cert-manager -o jsonpath="{.items[0].metadata.namespace}")
-  # this gets also logs for all pods in that namespace
-  inspect "ns/$operatorNamespace"
-  inspect clusterserviceversion "${operatorNamespace}"
+  # cert-manager CRDs, discovered dynamically
+  crds="$(getCRDs)"
+
+  # Namespaces where the cert-manager operator actually runs: the operator
+  # pod (Red Hat operator, upstream OLM operator and Helm installs) plus the
+  # namespace(s) holding a non-"Copied" cert-manager(-operator) CSV (covers
+  # AllNamespaces installs into e.g. openshift-operators).
+  operatorNamespaces="$(getCertManagerPodNamespace) $(getCertManagerOperatorNamespaces)"
+  operatorNamespaces="$(unique ${operatorNamespaces})"
+
+  if [ -z "${operatorNamespaces// /}" ]; then
+    echo "WARNING: could not detect any cert-manager operator namespace (no pods labelled app=cert-manager, no installed cert-manager(-operator) CSV)"
+  fi
+
+  # Operator namespace(s): full namespace inspection (includes pod logs),
+  # ClusterServiceVersions, and OLM resources (Subscription, InstallPlan, CSV,
+  # OperatorGroup, OperatorCondition, CatalogSource, Operator, OLMConfig).
+  # "oc adm inspect ns/<ns>" does not collect operators.coreos.com resources.
+  for namespace in ${operatorNamespaces}; do
+    inspect "ns/${namespace}"
+    inspect clusterserviceversion "${namespace}"
+    inspect "olm" "${namespace}"
+  done
 
   inspect nodes
+  # ClusterVersion state, so the OpenShift version is known without running
+  # the default must-gather image alongside this one.
+  inspect "ns/openshift-cluster-version"
 
-  for r in $(oc get clusterroles,clusterrolebindings -l 'app.kubernetes.io/instance=cert-manager' -oname); do
+  # cert-manager-related ClusterRoles/ClusterRoleBindings. The label
+  # selectors cover the Red Hat cert-manager-operator and Helm installs
+  # (app.kubernetes.io/instance=cert-manager) and the OLM-generated RBAC of
+  # both the Red Hat and the upstream jetstack CSVs.
+  rbacResources=""
+  for namespace in ${operatorNamespaces}; do
+    rbacResources+="$(oc get clusterroles,clusterrolebindings -l "operators.coreos.com/cert-manager.${namespace}" -oname 2>/dev/null) "
+    rbacResources+="$(oc get clusterroles,clusterrolebindings -l "operators.coreos.com/cert-manager-operator.${namespace}" -oname 2>/dev/null) "
+  done
+  rbacResources+="$(oc get clusterroles,clusterrolebindings -l app.kubernetes.io/instance=cert-manager -oname 2>/dev/null) "
+  for r in $(unique "${rbacResources}"); do
     inspect "$r"
   done
 
-  # inspect all cert-manager.io CRDs
-  crds="$(getCRDs)"
+  # inspect all cert-manager.io CRD definitions
   for crd in ${crds}; do
     inspect "crd/${crd}"
   done
 
-  certManagerNamespaces="$(getCertManagerNamespaces)"
+  # Collect every custom resource of the cluster-scoped cert-manager CRDs
+  # (e.g. ClusterIssuer, Bundle, CertificateRequestPolicy) explicitly, so
+  # they are gathered even when no namespaced cert-manager CR exists.
+  for crd in $(getClusterScopedCRDs "${crds}"); do
+    inspect "${crd}"
+  done
+
+  # Namespaces holding cert-manager custom resources: standard resources
+  # (with pod logs) plus every cert-manager CR in each namespace.
+  certManagerNamespaces="$(getCertManagerNamespaces "${crds}")"
   for namespace in ${certManagerNamespaces}; do
-    inspectNamespace ${namespace}
+    inspectNamespace "${namespace}" "${crds}"
   done;
 
-echo
-echo
-echo "Done"
-echo
+  echo
+  echo
+  echo "Done"
+  echo
 }
 
 main "$@"

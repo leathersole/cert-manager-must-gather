@@ -15,10 +15,10 @@
 default: image
 
 HUB ?= quay.io/leathersole
-TAG ?= 0.0.2
+TAG ?= 0.0.3
 
 lint:
-	find . -name '*.sh' -print0 | xargs -0 -r shellcheck
+	shellcheck gather_cert-manager.sh
 
 image:
 	podman build -t ${HUB}/cert-manager-must-gather:${TAG} .
