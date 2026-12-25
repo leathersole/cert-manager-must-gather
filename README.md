@@ -32,7 +32,7 @@ oc adm must-gather \
   --image=registry.redhat.io/openshift-service-mesh/istio-must-gather-rhel9:<OSSM operator version> \
   --image=quay.io/leathersole/kuadrant-must-gather:0.0.3 \
   --image=quay.io/leathersole/cert-manager-must-gather:0.0.3 \
-  --image=quay.io/leathersole/gateway-api-must-gather:0.0.2
+  --image=quay.io/leathersole/gateway-api-must-gather:0.0.3
 ```
 
 - The istio image version must match the installed Service Mesh operator version — the operator CSV's major.minor, e.g. operator `3.1.13` → `:3.1`. Look it up with:
